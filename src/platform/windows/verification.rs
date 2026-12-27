@@ -400,6 +400,11 @@ fn barrier(hwnd: Hwnd) {
     }
     thread::sleep(Duration::from_millis(20));
 }
+fn hash(text: &str) -> isize {
+    text.encode_utf16().fold(2166136261u32, |value, unit| {
+        (value ^ u32::from(unit)).wrapping_mul(16777619)
+    }) as isize
+}
 // Cross-process Edit text requires marshalled WM_SETTEXT/WM_GETTEXT. The similarly
 // named convenience APIs only access another process's window caption.
 unsafe fn set_control_text(hwnd: Hwnd, text: *const u16) -> isize {
@@ -642,9 +647,15 @@ pub fn run() -> io::Result<()> {
     let real = args.iter().any(|a| a == "--real");
     let baseline = args.iter().any(|a| a == "--baseline");
     let installed_ime = args.iter().any(|a| a == "--ime-real");
+    let ime_only = args.iter().any(|a| a == "--ime-only");
+    if ime_only && (real || baseline) {
+        return Err(io::Error::other("--ime-only requires controlled shortcuts"));
+    }
     let icons = args.iter().any(|a| a == "--icons");
     super::window::enable_dpi();
-    let root = std::env::current_dir()?.join("runtime").join(if icons {
+    let root = std::env::current_dir()?.join("runtime").join(if ime_only {
+        "probe-ime-only"
+    } else if icons {
         "probe-icons-controlled"
     } else if real {
         "probe-real"
@@ -708,7 +719,7 @@ pub fn run() -> io::Result<()> {
     if !real {
         launch_args.extend(["--source".into(), source.as_os_str().to_owned()]);
     }
-    if icons {
+    if icons || installed_ime || ime_only {
         launch_args.push("--measure-icons".into());
     }
     let mut timings = Vec::new();
@@ -722,6 +733,29 @@ pub fn run() -> io::Result<()> {
         let _ = fs::remove_file(data.join("icons.txt"));
     }
     fs::write(&theme_path, "dark\n")?;
+    if ime_only {
+        // No clipboard, user catalog, or unrelated hotkey/menu scenarios in the focused run.
+        launch_args.extend(["--icons".into(), if icons { "on" } else { "off" }.into()]);
+        let mut child = spawn(&exe, &launch_args)?;
+        let (hwnd, edit) = wait_window(&mut child)?;
+        sample(child.0.id(), "hidden", &mut memory)?;
+        let result = ime_probe::injected(hwnd, edit, &marker, &mut checks).and_then(|()| {
+            if installed_ime {
+                ime_probe::installed(hwnd, edit, &marker, &root, &mut checks)?;
+                sample(child.0.id(), "after_installed_ime", &mut memory)?;
+            }
+            Ok(())
+        });
+        unsafe { SendMessageW(hwnd, 0x111, tray::EXIT as usize, 0) };
+        expect(
+            child.0.wait()?.success(),
+            "clean IME probe exit",
+            &mut checks,
+        )?;
+        fs::write(root.join("memory.csv"), memory)?;
+        fs::write(root.join("checks.txt"), checks)?;
+        return result;
+    }
     for run in 0..5 {
         if run == 0 {
             let _ = fs::remove_file(&cache_path);

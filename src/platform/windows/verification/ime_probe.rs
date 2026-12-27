@@ -18,15 +18,39 @@ pub(super) fn injected(
     checks: &mut String,
 ) -> io::Result<()> {
     let _ = fs::remove_file(marker);
+    let height = || {
+        let mut rect = Rect::default();
+        unsafe { GetWindowRect(hwnd, &mut rect) };
+        rect.bottom - rect.top
+    };
     unsafe {
         SendMessageW(hwnd, 0x8001, 0, 0);
+        set_control_text(edit, wide("").as_ptr());
+        SendMessageW(hwnd, 0x8003, 0, 0);
+    }
+    let full_height = height();
+    unsafe {
+        // Weasel 0.18 reports content changes before and during composition, without
+        // opening an IMM candidate window. There will be no matching close notification.
+        SendMessageW(edit, 0x282, 3, 1);
         SendMessageW(edit, 0x10d, 0, 0);
+        SendMessageW(edit, 0x282, 3, 1);
         set_control_text(edit, wide("微信").as_ptr());
         SendMessageW(edit, 0x100, 0x0d, 1);
     }
     no_launch(marker, "injected composition Enter does not launch", checks)?;
+    expect(
+        height() == full_height,
+        "preedit preserves the list",
+        checks,
+    )?;
+    unsafe { SendMessageW(edit, 0x10e, 0, 0) };
+    expect(
+        wait_until(|| (1..full_height).contains(&height())),
+        "list shrinks on composition end without a candidate close or more keys",
+        checks,
+    )?;
     unsafe {
-        SendMessageW(edit, 0x10e, 0, 0);
         for _ in 0..10 {
             SendMessageW(edit, 0x100, 0x0d, 0x40000001);
         }
@@ -75,6 +99,7 @@ pub(super) fn injected(
         set_control_text(edit, wide("Synthetic App 000").as_ptr());
         SendMessageW(hwnd, 0x8003, 0, 0);
         SendMessageW(edit, 0x282, 5, 3); // Two candidate lists, with no start-composition notification.
+        SendMessageW(edit, 0x282, 3, 2); // A content change must not clear an open list either.
         SendMessageW(edit, 0x100, 0x28, 1);
         SendMessageW(edit, 0x101, 0x28, 0xc0000001u32 as isize);
         SendMessageW(edit, 0x282, 4, 1);
@@ -177,17 +202,42 @@ fn wait_until(mut condition: impl FnMut() -> bool) -> bool {
     true
 }
 fn focus(hwnd: Hwnd) -> io::Result<()> {
+    // A background SHOW may be denied. Start from a known hidden state before
+    // using the test hotkey, so a second toggle cannot accidentally hide it.
+    if unsafe { IsWindowVisible(hwnd) != 0 } {
+        unsafe { SendMessageW(hwnd, 0x8001, 0, 0) };
+        if unsafe { GetForegroundWindow() } == hwnd {
+            return Ok(());
+        }
+        unsafe { SendMessageW(hwnd, 0x800a, 0, 0) };
+    }
+    actual_hotkey();
+    input_focus(hwnd)
+}
+
+// Other foreground windows can restore their own typing mode between independent
+// scenarios. Never change the mode between losing focus and testing a recall.
+fn start_chinese(hwnd: Hwnd, edit: Hwnd, chinese: Handle) -> io::Result<()> {
+    focus(hwnd)?;
     unsafe {
-        SendMessageW(hwnd, 0x8001, 0, 0);
+        SendMessageW(hwnd, 0x50, 0, chinese as isize);
+        let ime = ImmGetDefaultIMEWnd(edit);
+        if ime.is_null() {
+            return Err(io::Error::other("native Edit has no default IME window"));
+        }
+        SendMessageW(ime, 0x283, 6, 1);
+        SendMessageW(ime, 0x283, 2, 1);
     }
-    if unsafe { GetForegroundWindow() } != hwnd {
-        actual_hotkey();
-        actual_hotkey();
-    }
-    if unsafe { GetForegroundWindow() } != hwnd {
-        return Err(io::Error::other(
-            "IME keyboard test requires own launcher foreground",
-        ));
+    input_focus(hwnd)
+}
+
+fn preedit(hwnd: Hwnd, keys: &str) -> io::Result<()> {
+    type_keys(hwnd, keys)?;
+    input_focus(hwnd)?;
+    if unsafe { SendMessageW(hwnd, 0x800e, 6, 0) } == 0 {
+        return Err(io::Error::other(format!(
+            "installed IME did not start composition for test input {keys}"
+        )));
     }
     Ok(())
 }
@@ -255,18 +305,57 @@ pub(super) fn installed(
         unsafe { SendMessageW(ime, 0x283, 1, 0) }
     ));
 
+    // Start with a different list. Read the result rows before any navigation, SHOW
+    // or second Enter can force a sync and hide a missed refresh.
+    let rows = || unsafe { SendMessageW(hwnd, 0x800e, 4, 0) };
+    let expected = hash("微信\0");
+    unsafe {
+        set_control_text(edit, wide("").as_ptr());
+        SendMessageW(hwnd, 0x8003, 0, 0);
+    }
+    let initial = rows();
     focus(hwnd)?;
-    type_keys(hwnd, "weixin")?;
+    preedit(hwnd, "weixin")?;
+    expect(
+        initial != expected && rows() == initial && text(edit) != "weixin",
+        "installed IME keeps the original list during preedit",
+        checks,
+    )?;
+    let _ = fs::remove_file(marker);
+    press(hwnd, 0x0d)?;
+    let updated = wait_until(|| text(edit) == "weixin" && rows() == expected);
+    input_focus(hwnd)?;
+    expect(
+        updated && unsafe { IsWindowVisible(hwnd) != 0 },
+        &format!(
+            "single IME Enter commits weixin and displays only 微信 before another key (text_matches={}, rows={}, expected={expected})",
+            text(edit) == "weixin",
+            rows()
+        ),
+        checks,
+    )?;
+    no_launch(marker, "single IME Enter does not launch", checks)?;
+    screenshot(hwnd, &root.join("ime-enter.bmp"))?;
+
+    focus(hwnd)?;
+    // The held-key case must make a fresh commit, not inherit the preceding weixin.
+    unsafe { set_control_text(edit, wide("").as_ptr()) };
+    preedit(hwnd, "weixin")?;
     press(hwnd, 0x28)?;
     press(hwnd, 0x26)?;
     capture(hwnd, &root.join("ime-preedit.bmp"), true)?;
     let before = text(edit);
     let _ = fs::remove_file(marker);
+    input_focus(hwnd)?;
     unsafe {
         keybd_event(0x0d, 0, 0, 0);
     }
     thread::sleep(Duration::from_millis(100));
     for _ in 0..5 {
+        if let Err(error) = input_focus(hwnd) {
+            unsafe { keybd_event(0x0d, 0, 2, 0) };
+            return Err(error);
+        }
         unsafe {
             keybd_event(0x0d, 0, 0, 0);
         }
@@ -296,8 +385,8 @@ pub(super) fn installed(
         checks,
     )?;
 
-    focus(hwnd)?;
-    type_keys(hwnd, "weixin")?;
+    start_chinese(hwnd, edit, chinese)?;
+    preedit(hwnd, "weixin")?;
     press(hwnd, 0x20)?;
     thread::sleep(Duration::from_millis(150));
     let committed = text(edit);
@@ -316,11 +405,11 @@ pub(super) fn installed(
     )?;
     fs::write(root.join("ime-checks-progress.txt"), &*checks)?;
 
-    focus(hwnd)?;
+    start_chinese(hwnd, edit, chinese)?;
     // This scenario tests cancellation from an explicitly empty query. show() now retains
     // the last committed query; the preceding scenarios already replace its full selection.
     unsafe { set_control_text(edit, wide("").as_ptr()) };
-    type_keys(hwnd, "weixin")?;
+    preedit(hwnd, "weixin")?;
     press(hwnd, 0x1b)?;
     expect(
         unsafe { IsWindowVisible(hwnd) != 0 } && text(edit).is_empty(),
@@ -334,26 +423,88 @@ pub(super) fn installed(
         "installed IME second Escape hides launcher",
         checks,
     )?;
-    focus(hwnd)?;
-    type_keys(hwnd, "weixin")?;
-    unsafe {
-        SendMessageW(hwnd, 0x6, 0, 0);
-    }
+    start_chinese(hwnd, edit, chinese)?;
+    preedit(hwnd, "weixin")?;
+    // Exercise a real hide/reopen with the registered test hotkey. The injected
+    // scenario above covers WA_INACTIVE without a corresponding foreground change.
+    input_focus(hwnd)?;
+    actual_hotkey();
     expect(
         unsafe { IsWindowVisible(hwnd) == 0 },
-        "hide cancels installed IME composition",
+        "hotkey hides the launcher during installed IME composition",
         checks,
     )?;
-    focus(hwnd)?;
-    unsafe {
-        set_control_text(edit, wide("jsb").as_ptr());
-    }
+    actual_hotkey();
+    input_focus(hwnd)?;
+    preedit(hwnd, "jsb")?;
     let _ = fs::remove_file(marker);
+    press(hwnd, 0x0d)?;
+    expect(
+        wait_until(|| text(edit) == "jsb" && rows() == hash("记事本\0")),
+        "reopened IME commits only the new pinyin and refreshes before launch",
+        checks,
+    )?;
+    no_launch(marker, "reopened IME confirmation does not launch", checks)?;
     press(hwnd, 0x0d)?;
     expect(
         wait_marker(marker)?.contains("参数 with spaces|1"),
         "reopen after installed IME cancel can launch another query",
         checks,
     )?;
+    rapid_reopen(hwnd, edit, chinese, marker, checks)
+}
+
+fn rapid_reopen(
+    hwnd: Hwnd,
+    edit: Hwnd,
+    chinese: Handle,
+    marker: &Path,
+    checks: &mut String,
+) -> io::Result<()> {
+    let mut other = spawn(&std::env::current_exe()?, &["--input-source".into()])?;
+    let (source, source_edit) = input_session_probe::wait_source(&mut other)?;
+    let _ = fs::remove_file(marker);
+    start_chinese(hwnd, edit, chinese)?;
+    unsafe {
+        set_control_text(edit, wide("qq").as_ptr());
+        SendMessageW(edit, 0xb1, 0, -1); // EM_SETSEL, replace the prior query on commit.
+    }
+    type_keys(hwnd, "weixin")?;
+    let composing = || unsafe { SendMessageW(hwnd, 0x800e, 6, 0) != 0 };
+    expect(composing(), "real preedit before focus loss", checks)?;
+    input_focus(hwnd)?;
+    // Recall as soon as the other process owns focus. The usual settle delay
+    // between hotkeys lets the IME expire its old session and masks the bug.
+    input_session_probe::source_hotkey();
+    expect(
+        wait_until(|| unsafe { GetForegroundWindow() == source && IsWindowVisible(hwnd) == 0 }),
+        "another process takes focus and hides the launcher",
+        checks,
+    )?;
+    actual_hotkey();
+    input_focus(hwnd)?;
+    expect(
+        text(edit) == "qq" && !composing(),
+        "rapid recall preserves the previous committed query",
+        checks,
+    )?;
+    type_keys(hwnd, "jsb")?;
+    expect(composing(), "fresh preedit after rapid recall", checks)?;
+    press(hwnd, 0x0d)?;
+    expect(
+        wait_until(|| {
+            text(edit) == "jsb" && unsafe { SendMessageW(hwnd, 0x800e, 4, 0) } == hash("记事本\0")
+        }),
+        "first Enter after focus loss commits only jsb and refreshes the list",
+        checks,
+    )?;
+    input_focus(hwnd)?;
+    no_launch(marker, "rapid recall confirmation does not launch", checks)?;
+    expect(
+        text(source_edit).is_empty(),
+        "other Edit stays empty",
+        checks,
+    )?;
+    unsafe { SendMessageW(source, 0x10, 0, 0) };
     Ok(())
 }

@@ -158,6 +158,7 @@ pub(super) unsafe fn message(hwnd: Hwnd, msg: u32, wp: usize) -> Option<isize> {
                         .flat_map(|row| row.iter().copied().chain(Some(0))),
                 ),
                 5 => hash(view()?.cue.iter().copied().take_while(|unit| *unit != 0)),
+                6 => isize::from(is_composing()),
                 _ => 0,
             }
         }

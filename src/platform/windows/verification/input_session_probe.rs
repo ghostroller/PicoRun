@@ -112,7 +112,7 @@ pub(super) fn source() -> io::Result<()> {
     }
     Ok(())
 }
-fn wait_source(child: &mut Running) -> io::Result<(Hwnd, Hwnd)> {
+pub(super) fn wait_source(child: &mut Running) -> io::Result<(Hwnd, Hwnd)> {
     let start = Instant::now();
     loop {
         let hwnd = unsafe { FindWindowW(wide(CLASS).as_ptr(), null()) };
@@ -175,19 +175,22 @@ fn focus_source(hwnd: Hwnd, chinese: Handle, open: bool) -> io::Result<()> {
     }
     Ok(())
 }
+pub(super) fn source_hotkey() {
+    unsafe {
+        keybd_event(0x11, 0, 0, 0);
+        keybd_event(0x12, 0, 0, 0);
+        keybd_event(0x79, 0, 0, 0);
+        keybd_event(0x79, 0, 2, 0);
+        keybd_event(0x12, 0, 2, 0);
+        keybd_event(0x11, 0, 2, 0);
+    }
+}
 fn return_source(hwnd: Hwnd) -> io::Result<()> {
     unsafe { SendMessageW(hwnd, 0x8001, 0, 0) };
     if unsafe { GetForegroundWindow() } != hwnd {
         // The background driver cannot steal focus. A real registered hotkey grants
         // our controlled source the same activation permission as the launcher.
-        unsafe {
-            keybd_event(0x11, 0, 0, 0);
-            keybd_event(0x12, 0, 0, 0);
-            keybd_event(0x79, 0, 0, 0);
-            keybd_event(0x79, 0, 2, 0);
-            keybd_event(0x12, 0, 2, 0);
-            keybd_event(0x11, 0, 2, 0);
-        }
+        source_hotkey();
         thread::sleep(Duration::from_millis(150));
     }
     if unsafe { GetForegroundWindow() } != hwnd {

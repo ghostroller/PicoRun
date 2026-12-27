@@ -2,6 +2,7 @@ use super::{
     discovery, ffi::*, icons, ime, input_language, instance, settings, startup, tray, wide, Hotkey,
     DEFAULT_HOTKEY,
 };
+mod candidates;
 mod diagnostics;
 use crate::{
     cache,
@@ -25,6 +26,8 @@ const CLASS: &str = "PicoRun.Native.v1";
 const SHOW: u32 = 0x8001;
 const REFRESH: u32 = 0x8002;
 const INPUT_CHANGED: u32 = 0x8003;
+const IMN_OPENCANDIDATE: usize = 5;
+const IMN_CLOSECANDIDATE: usize = 4;
 pub struct Options {
     pub hotkey: String,
     pub data_dir: Option<PathBuf>,
@@ -377,17 +380,33 @@ fn is_composing() -> bool {
 }
 fn cancel_composition() {
     // Only our Edit's context is affected. No input method/layout or global open status is changed.
-    if is_composing() {
+    // Both IMM and TSF may synchronously reenter the window procedure during cancellation.
+    thread_local! { static CANCELING: Cell<bool> = const { Cell::new(false) }; }
+    if CANCELING.replace(true) {
+        return;
+    }
+    let edit = EDIT.get();
+    if !edit.is_null() && is_composing() && EDIT.get() == edit {
         unsafe {
-            let edit = EDIT.get();
-            let context = ImmGetContext(edit);
-            if !context.is_null() {
-                ImmNotifyIME(context, 0x15, 4, 0); // NI_COMPOSITIONSTR / CPS_CANCEL.
-                ImmReleaseContext(edit, context);
+            let before = candidates::snapshot(edit);
+            // TSF enumeration can reenter the Edit and even destroy it.
+            if EDIT.get() == edit {
+                let context = ImmGetContext(edit);
+                if !context.is_null() {
+                    ImmNotifyIME(context, 0x15, 4, 0); // NI_COMPOSITIONSTR / CPS_CANCEL.
+                    ImmReleaseContext(edit, context);
+                }
+            }
+            // Some IMEs keep a candidate session alive after the Edit has cancelled.
+            if let Some(before) = before {
+                if EDIT.get() == edit && GetFocus() == edit {
+                    candidates::abort_survivor(edit, &before);
+                }
             }
         }
     }
     IME.set(ime::State::EMPTY);
+    CANCELING.set(false);
 }
 fn update_ime_font(hwnd: Hwnd) {
     // Read the control's actual font: WM_SETFONT can precede the Runtime swap on a DPI change.
@@ -712,8 +731,10 @@ unsafe extern "system" fn edit_proc(hwnd: Hwnd, msg: u32, wp: usize, lp: isize) 
             post_query();
             return result;
         }
-        0x282 if wp == 5 || wp == 3 => update_ime(|s| s.candidates_open(lp as u32)),
-        0x282 if wp == 4 => {
+        // Weasel can send IMN_CHANGECANDIDATE without an open/close pair. Forward
+        // content changes to Edit without latching a candidate window past composition.
+        0x282 if wp == IMN_OPENCANDIDATE => update_ime(|s| s.candidates_open(lp as u32)),
+        0x282 if wp == IMN_CLOSECANDIDATE => {
             let result = CallWindowProcW(EDIT_PROC.get(), hwnd, msg, wp, lp);
             update_ime(|s| s.candidates_close(lp as u32));
             post_query();

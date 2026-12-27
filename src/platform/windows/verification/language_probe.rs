@@ -8,11 +8,6 @@ unsafe extern "system" {
     fn GetMenuState(menu: Handle, item: u32, flags: u32) -> u32;
     fn GetMenuStringW(menu: Handle, item: u32, text: *mut u16, count: i32, flags: u32) -> i32;
 }
-fn hash(text: &str) -> isize {
-    text.encode_utf16().fold(2166136261u32, |value, unit| {
-        (value ^ u32::from(unit)).wrapping_mul(16777619)
-    }) as isize
-}
 fn metric(hwnd: Hwnd, key: usize) -> isize {
     unsafe { SendMessageW(hwnd, 0x800e, key, 0) }
 }
