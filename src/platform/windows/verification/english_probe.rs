@@ -122,13 +122,15 @@ fn toggle(hwnd: Hwnd) {
         SendMessageW(hwnd, 0x111, tray::ENGLISH as usize, 0);
     }
 }
-fn is_english(hwnd: Hwnd) -> bool {
+pub(super) fn is_english(hwnd: Hwnd) -> bool {
     if layout(hwnd) as usize & 0x3ff == 9 {
         return true;
     }
     unsafe {
         let edit = FindWindowExW(hwnd, null_mut(), wide("Edit").as_ptr(), null());
-        SendMessageW(ImmGetDefaultIMEWnd(edit), 0x283, 5, 0) == 0
+        let ime = ImmGetDefaultIMEWnd(edit);
+        !ime.is_null()
+            && (SendMessageW(ime, 0x283, 5, 0) == 0 || SendMessageW(ime, 0x283, 1, 0) & 1 == 0)
     }
 }
 fn prior_layout(hwnd: Hwnd) -> Handle {

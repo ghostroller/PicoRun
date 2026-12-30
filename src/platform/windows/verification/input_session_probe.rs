@@ -199,6 +199,8 @@ fn return_source(hwnd: Hwnd) -> io::Result<()> {
     Ok(())
 }
 fn invoke(hwnd: Hwnd, edit: Hwnd, checks: &mut String) -> io::Result<()> {
+    // A retained "weixin" must not pass when all new keys went into an IME candidate.
+    unsafe { set_control_text(edit, wide("qq").as_ptr()) };
     actual_hotkey();
     let start = Instant::now();
     while unsafe { GetForegroundWindow() } != hwnd && start.elapsed() < Duration::from_secs(3) {
@@ -214,14 +216,16 @@ fn invoke(hwnd: Hwnd, edit: Hwnd, checks: &mut String) -> io::Result<()> {
         checks,
     )?;
     expect(
-        layout(hwnd) as usize & 0x3ff == 9 || input_state(hwnd, edit).open == 0,
+        english_probe::is_english(hwnd),
         "input session uses English mode",
         checks,
     )?;
     ime_probe::type_keys(hwnd, "weixin")?;
     expect(
-        ime_probe::text(edit) == "weixin",
-        "real keys form literal English query",
+        ime_probe::text(edit) == "weixin"
+            && unsafe { SendMessageW(hwnd, 0x800e, 6, 0) } == 0
+            && unsafe { SendMessageW(hwnd, 0x800e, 4, 0) } == hash("微信\0"),
+        "real keys replace prior text and find 微信 without composition or Enter",
         checks,
     )
 }
@@ -235,6 +239,25 @@ fn key(hwnd: Hwnd, value: u8) -> io::Result<()> {
     }
     thread::sleep(Duration::from_millis(150));
     Ok(())
+}
+fn verify_source_typing(
+    source: Hwnd,
+    edit: Hwnd,
+    open: bool,
+    checks: &mut String,
+) -> io::Result<()> {
+    unsafe { set_control_text(edit, wide("").as_ptr()) };
+    ime_probe::type_keys(source, "weixin")?;
+    key(source, 0x20)?;
+    let text = ime_probe::text(edit);
+    expect(
+        text == if open { "微信" } else { "weixin " },
+        &format!(
+            "original window really types {} after returning (actual={text:?})",
+            if open { "Chinese" } else { "English" }
+        ),
+        checks,
+    )
 }
 pub(super) fn run() -> io::Result<()> {
     let root = std::env::current_dir()?.join("runtime/probe-input-session");
@@ -276,6 +299,7 @@ pub(super) fn run() -> io::Result<()> {
         })?;
     let args = [
         "--hidden".into(),
+        "--measure-icons".into(),
         "--hotkey".into(),
         "Ctrl+Alt+F11".into(),
         "--data-dir".into(),
@@ -308,7 +332,7 @@ pub(super) fn run() -> io::Result<()> {
             // Repeated invocation must not replace the original mode with temporary English.
             unsafe { SendMessageW(hwnd, 0x8001, 0, 0) };
             expect(
-                layout(hwnd) as usize & 0x3ff == 9 || input_state(hwnd, edit).open == 0,
+                english_probe::is_english(hwnd),
                 "repeated show remains English",
                 &mut checks,
             )?;
@@ -368,20 +392,50 @@ pub(super) fn run() -> io::Result<()> {
             }
             fs::write(root.join("checks-progress.txt"), &checks)?;
         }
-        unsafe {
-            set_control_text(source_edit, wide("").as_ptr());
+        verify_source_typing(source, source_edit, open, &mut checks)?;
+    }
+    // Opt in only on an IME configured to switch Chinese/English with Shift.
+    if std::env::args_os().any(|arg| arg == "--shift-recall") {
+        for open in [true, false] {
+            focus_source(source, chinese, open)?;
+            let before = input_state(source, source_edit);
+            expect(
+                before.open == isize::from(open),
+                "Shift recall source mode set",
+                &mut checks,
+            )?;
+            invoke(hwnd, edit, &mut checks)?;
+            key(hwnd, 0x10)?;
+            ime_probe::type_keys(hwnd, "weixin")?;
+            expect(
+                unsafe { SendMessageW(hwnd, 0x800e, 6, 0) } != 0,
+                "manual Shift allows Chinese composition during this session",
+                &mut checks,
+            )?;
+            for _ in 0..2 {
+                if unsafe { GetForegroundWindow() } != hwnd {
+                    return Err(io::Error::other("launcher lost foreground before hotkey"));
+                }
+                actual_hotkey();
+                expect(
+                    unsafe { IsWindowVisible(hwnd) } == 0,
+                    "hotkey hides the launcher",
+                    &mut checks,
+                )?;
+                return_source(source)?;
+                thread::sleep(Duration::from_millis(100));
+                expect(
+                    input_state(source, source_edit).same_typing_mode(&before),
+                    "source typing mode survives Shift and recall",
+                    &mut checks,
+                )?;
+                fs::write(root.join("checks-progress.txt"), &checks)?;
+                invoke(hwnd, edit, &mut checks)?;
+            }
+            key(hwnd, 0x1b)?;
+            return_source(source)?;
+            verify_source_typing(source, source_edit, open, &mut checks)?;
         }
-        ime_probe::type_keys(source, "weixin")?;
-        key(source, 0x20)?;
-        expect(
-            ime_probe::text(source_edit) == if open { "微信" } else { "weixin " },
-            &format!(
-                "original window really types {} after returning (actual={:?})",
-                if open { "Chinese" } else { "English" },
-                ime_probe::text(source_edit)
-            ),
-            &mut checks,
-        )?;
     }
     sample(child.0.id(), "after_sessions", &mut memory)?;
     focus_source(source, chinese, true)?;

@@ -8,6 +8,15 @@ struct Mode {
     open: bool,
     conversion: Option<(u32, u32)>,
 }
+impl Mode {
+    fn needs_english_switch(self) -> bool {
+        const IME_CMODE_NATIVE: u32 = 1;
+        // Some TSF services change only the conversion bit on Shift. Their open
+        // flag can be set for English or clear while they still compose Chinese.
+        self.conversion
+            .map_or(self.open, |(flags, _)| flags & IME_CMODE_NATIVE != 0)
+    }
+}
 #[derive(Clone, Copy)]
 struct Origin {
     window: Hwnd,
@@ -20,6 +29,7 @@ struct Session {
     layout: Handle,
     mode: Option<Mode>,
     origin: Option<Origin>,
+    reopen_edit: bool,
 }
 thread_local! {
     // HWND/HKL are borrowed identifiers. Only mode values are saved; no HIMC is retained.
@@ -44,7 +54,10 @@ struct Context {
 impl Context {
     fn get(hwnd: Hwnd) -> Option<Self> {
         let handle = unsafe { ImmGetContext(hwnd) };
-        (!handle.is_null()).then_some(Self { hwnd, handle })
+        if handle.is_null() {
+            return None;
+        }
+        Some(Self { hwnd, handle })
     }
     fn mode(&self) -> Mode {
         let mut conversion = 0;
@@ -139,6 +152,7 @@ pub fn remember(window: Hwnd, edit: Hwnd, from_foreground: bool) -> io::Result<(
         layout,
         mode,
         origin,
+        reopen_edit: false,
     }));
     Ok(())
 }
@@ -159,9 +173,31 @@ pub fn begin(window: Hwnd, edit: Hwnd) -> io::Result<()> {
                 return Err(io::Error::last_os_error());
             }
             if let Some(context) = Context::get(edit) {
-                if unsafe { ImmGetOpenStatus(context.handle) } == 0
-                    || unsafe { ImmSetOpenStatus(context.handle, 0) } != 0
-                        && unsafe { ImmGetOpenStatus(context.handle) } == 0
+                let mode = context.mode();
+                if !mode.needs_english_switch() {
+                    return Ok(());
+                }
+                if !mode.open {
+                    // A second close has no effect. Resynchronize the closed
+                    // context once, then re-read it: opening can itself toggle
+                    // to alphanumeric. Never toggle that state back to native.
+                    unsafe { ImmSetOpenStatus(context.handle, 1) };
+                    let updated = context.mode();
+                    if !updated.open || !updated.needs_english_switch() {
+                        return Ok(());
+                    }
+                }
+                // Record only what we change in our own context. Publish before
+                // ImmSetOpenStatus can deliver synchronous focus notifications.
+                let Some(session) = PREVIOUS.get().filter(|s| s.edit == edit) else {
+                    return Ok(());
+                };
+                PREVIOUS.set(Some(Session {
+                    reopen_edit: session.reopen_edit || mode.open,
+                    ..session
+                }));
+                if unsafe { ImmSetOpenStatus(context.handle, 0) } != 0
+                    && unsafe { ImmGetOpenStatus(context.handle) } == 0
                 {
                     return Ok(());
                 }
@@ -192,6 +228,15 @@ pub fn begin(window: Hwnd, edit: Hwnd) -> io::Result<()> {
 }
 
 pub fn restore() -> io::Result<()> {
+    finish(false)
+}
+
+/// Disabling the option in place restores typing mode in the still-visible Edit.
+pub fn disable() -> io::Result<()> {
+    finish(true)
+}
+
+fn finish(disabling: bool) -> io::Result<()> {
     if RESTORING.get() {
         return Ok(());
     }
@@ -201,26 +246,39 @@ pub fn restore() -> io::Result<()> {
     };
     RESTORING.set(true);
     let _restoring = Restoring;
-    let result = restore_session(previous);
+    let result = restore_session(previous, disabling);
     if result.is_err() && PREVIOUS.get().is_none() {
         PREVIOUS.set(Some(previous)); // A later hide/close can retry.
     }
     result
 }
-fn restore_session(previous: Session) -> io::Result<()> {
+fn restore_session(previous: Session, disabling: bool) -> io::Result<()> {
     if unsafe { GetKeyboardLayout(0) != previous.layout }
         && unsafe { ActivateKeyboardLayout(previous.layout, 0) }.is_null()
     {
         return Err(io::Error::last_os_error());
     }
-    let own = restore_mode(previous);
+    // The origin's conversion flags belong to its own context. Copying them
+    // into the hidden Edit can undo a manual Shift and invert the next recall.
+    let own = if disabling || previous.origin.is_none() {
+        restore_mode(previous.edit, previous.mode)
+    } else if previous.reopen_edit {
+        restore_mode(
+            previous.edit,
+            Some(Mode {
+                open: true,
+                conversion: None,
+            }),
+        )
+    } else {
+        Ok(())
+    };
     let origin = restore_origin(previous);
     own.and(origin)
 }
-fn restore_mode(previous: Session) -> io::Result<()> {
-    if let Some(mode) = previous.mode {
-        let context =
-            Context::get(previous.edit).ok_or_else(|| io::Error::other(Text::EditContext))?;
+fn restore_mode(edit: Hwnd, mode: Option<Mode>) -> io::Result<()> {
+    if let Some(mode) = mode {
+        let context = Context::get(edit).ok_or_else(|| io::Error::other(Text::EditContext))?;
         let current = context.mode();
         // Some TSF IMEs derive their open state from IME_CMODE_NATIVE. Restoring
         // a stale native flag in a closed context can reopen it asynchronously.
@@ -278,4 +336,26 @@ fn restore_origin(previous: Session) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Mode;
+
+    #[test]
+    fn conversion_mode_takes_precedence_over_the_open_flag() {
+        let needs_switch = |open, flags: Option<u32>| {
+            Mode {
+                open,
+                conversion: flags.map(|flags| (flags, 0)),
+            }
+            .needs_english_switch()
+        };
+        for open in [true, false] {
+            assert!(!needs_switch(open, Some(0)));
+            assert!(!needs_switch(open, Some(0x710)));
+            assert!(needs_switch(open, Some(0x711)));
+            assert_eq!(needs_switch(open, None), open);
+        }
+    }
 }

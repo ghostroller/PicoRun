@@ -604,7 +604,7 @@ fn toggle_english() {
     let result = if enabled && unsafe { IsWindowVisible(WINDOW.get()) != 0 } {
         input_language::begin(WINDOW.get(), EDIT.get())
     } else {
-        input_language::restore()
+        input_language::disable()
     };
     if let Err(error) = result {
         report(Notice::error(Text::InputChange, error));
